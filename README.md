@@ -50,18 +50,19 @@ SLS_SOURCE=hyperf
 
 ## 批量与连接池
 
-- 默认累计 100 条或等待 1 秒后调用一次 `PutLogs`。
-- 达到批量阈值后在当前协程发送，不再为每条日志创建独立协程。
+- 协程环境下，默认累计 100 条、估算达到 2 MiB 或等待 1 秒后提交批次。发送协程负责 PB 编码、压缩、HTTP 请求和重试，业务协程无需等待 SLS 返回。
+- 每个 Handler 默认最多同时发送 2 批，且不超过连接池上限。繁忙时按提交顺序缓存最多 4 批，由空闲下来的发送协程继续处理。将 `SLS_MAX_PENDING_BATCHES` 设为 0 可关闭排队。并发上限和排队容量按实例计算，多进程、多日志通道各自独立。
 - HTTP 传输使用当前客户端实例自己的 Hyperf `PoolHandler`，不会修改 Tea SDK 的进程级全局配置。
-- 连接池满时由当前日志调用自然等待，避免无限堆积发送协程。
-- 非协程环境会立即发送；Handler `reset` 或 `close` 时会刷新未满批次。
-- 发送失败的批次写入 `SLS_FALLBACK_PATH`，默认是 `runtime/logs/hyperf.log`。
+- 队列已满、发送协程创建失败或投递失败时，当前批次写入 `SLS_FALLBACK_PATH`，默认为 `runtime/logs/hyperf.log`。可搜索 `SLS overflow failed`、`SLS dispatch failed` 和 `SLS push failed` 区分原因。队列满时业务协程会承担文件写入开销，落盘后不会自动补投。
+- 非协程环境立即同步发送。显式调用 `flush()`、`reset()` 或 `close()` 会提交尾批，在协程内最多等待 `SLS_TIMEOUT` 秒。超时后发送协程仍可继续处理。队列仅保存在内存中，进程被强制终止时未完成的日志可能丢失。
 
 可按业务量调整：
 
 ```dotenv
 SLS_BATCH_SIZE=100
 SLS_FLUSH_INTERVAL=1
+SLS_MAX_CONCURRENT_BATCHES=2
+SLS_MAX_PENDING_BATCHES=4
 SLS_MAX_GUZZLE_CONNECTIONS=50
 SLS_CONNECT_TIMEOUT=3
 SLS_TIMEOUT=5

@@ -16,6 +16,8 @@ return [
     'shardKey' => env('SLS_SHARD_KEY', ''),
     'batchSize' => (int) env('SLS_BATCH_SIZE', 100),
     'flushInterval' => (float) env('SLS_FLUSH_INTERVAL', 1),
+    'maxConcurrentBatches' => (int) env('SLS_MAX_CONCURRENT_BATCHES', 2),
+    'maxPendingBatches' => (int) env('SLS_MAX_PENDING_BATCHES', 4),
     'maxFieldLength' => (int) env('SLS_MAX_FIELD_LENGTH', 262144),
     'maxBatchBytes' => (int) env('SLS_MAX_BATCH_BYTES', 2097152),
     'maxGuzzleConnections' => (int) env('SLS_MAX_GUZZLE_CONNECTIONS', 50),

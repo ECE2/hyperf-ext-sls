@@ -6,13 +6,15 @@ namespace Ece2\HyperfExtSls;
 
 use BackedEnum;
 use Hyperf\Coroutine\Coroutine;
+use Hyperf\Engine\Channel;
+use Hyperf\Logger\Logger;
 use InvalidArgumentException;
 use Monolog\Formatter\LineFormatter;
 use Monolog\Handler\AbstractProcessingHandler;
 use Monolog\Handler\StreamHandler;
 use Monolog\Level;
-use Monolog\Logger;
 use Monolog\LogRecord;
+use RuntimeException;
 use Stringable;
 use Throwable;
 use UnitEnum;
@@ -37,6 +39,17 @@ class SlsHandler extends AbstractProcessingHandler
     private int $bufferBytes = 0;
 
     private bool $flushScheduled = false;
+
+    private int $maxConcurrentBatches;
+
+    private int $maxPendingBatches;
+
+    private int $sending = 0;
+
+    /** @var list<list<\Aliyun_Log_Models_LogItem>> */
+    private array $pending = [];
+
+    private ?Channel $drained = null;
 
     private int $batchSize;
 
@@ -70,6 +83,9 @@ class SlsHandler extends AbstractProcessingHandler
 
         $this->batchSize = max(1, min(4096, (int) ($config['batchSize'] ?? 100)));
         $this->flushInterval = max(0.01, (float) ($config['flushInterval'] ?? 1.0));
+        $maxConnections = max(1, (int) ($config['maxGuzzleConnections'] ?? 50));
+        $this->maxConcurrentBatches = max(1, min($maxConnections, (int) ($config['maxConcurrentBatches'] ?? 2)));
+        $this->maxPendingBatches = max(0, (int) ($config['maxPendingBatches'] ?? 4));
         $this->maxFieldLength = max(1024, min(1024 * 1024, (int) ($config['maxFieldLength'] ?? 262144)));
         $this->maxBatchBytes = max(
             1024,
@@ -88,7 +104,7 @@ class SlsHandler extends AbstractProcessingHandler
             (string) $config['accessKeyId'],
             (string) $config['accessKeySecret'],
             (string) ($config['securityToken'] ?? ''),
-            max(1, (int) ($config['maxGuzzleConnections'] ?? 50)),
+            $maxConnections,
             max(0.1, (float) ($config['connectTimeout'] ?? 3.0)),
             max(0.1, (float) ($config['timeout'] ?? 5.0))
         );
@@ -98,7 +114,10 @@ class SlsHandler extends AbstractProcessingHandler
             $fallbackPath !== '' ? $fallbackPath : BASE_PATH . '/runtime/logs/hyperf.log',
             Level::Error
         );
-        $handler->setFormatter(new LineFormatter(null, 'Y-m-d H:i:s', true, true));
+        // 整批落盘时保留超过 Monolog 默认 1000 条的记录。独立文件通道使用 Hyperf 的协程兼容 Logger。
+        $formatter = new LineFormatter(null, 'Y-m-d H:i:s', true, true);
+        $formatter->setMaxNormalizeItemCount(max($formatter->getMaxNormalizeItemCount(), $this->batchSize));
+        $handler->setFormatter($formatter);
         $this->downgradeLogger = new Logger('sls_fallback', [$handler]);
     }
 
@@ -137,45 +156,64 @@ class SlsHandler extends AbstractProcessingHandler
                 $itemBytes += strlen($key) + strlen($value) + 8;
             }
 
-            // 在 PB 编码前按保守估算控制批次体积，避免单批超过官方 SDK 的 3 MB 限制。
-            if ($this->buffer !== [] && $this->bufferBytes + $itemBytes > $this->maxBatchBytes) {
-                $this->flush();
-            }
-
-            $this->buffer[] = new \Aliyun_Log_Models_LogItem($record->datetime->getTimestamp(), $contents);
-            $this->bufferBytes += $itemBytes;
+            $item = new \Aliyun_Log_Models_LogItem($record->datetime->getTimestamp(), $contents);
         } catch (Throwable $throwable) {
             $this->writeFallback([$record->toArray()], $throwable, 'normalize');
             return;
         }
 
         if (! Coroutine::inCoroutine()) {
-            $this->flush();
+            $this->send([$item]);
             return;
         }
 
-        // 首条待发送日志启动一次定时刷新；满批发送期间复用该定时器，避免高峰期堆积 sleep 协程。
-        if (! $this->flushScheduled) {
-            $this->flushScheduled = true;
-            if (Coroutine::create(function (): void {
-                Coroutine::sleep($this->flushInterval);
-                $this->flushScheduled = false;
-                $this->flush();
-            }) < 0) {
-                $this->flushScheduled = false;
-                $this->flush();
-            }
+        // 换批时先接收新记录，避免旧批次降级写文件让出协程后覆盖其他请求的日志。
+        if ($this->buffer !== [] && $this->bufferBytes + $itemBytes > $this->maxBatchBytes) {
+            $batch = $this->buffer;
+            $this->buffer = [$item];
+            $this->bufferBytes = $itemBytes;
+            $this->dispatch($batch);
+        } else {
+            $this->buffer[] = $item;
+            $this->bufferBytes += $itemBytes;
         }
 
-        if (count($this->buffer) >= $this->batchSize) {
-            $this->flush();
+        if (count($this->buffer) >= $this->batchSize || $this->bufferBytes >= $this->maxBatchBytes) {
+            $this->submitBuffer();
+            return;
+        }
+
+        // 仅未满批时启动计时，后续批次复用同一个定时协程。
+        if (! $this->flushScheduled && $this->buffer !== []) {
+            $this->flushScheduled = true;
+            try {
+                if (Coroutine::create(function (): void {
+                    Coroutine::sleep($this->flushInterval);
+                    $this->flushScheduled = false;
+                    $this->submitBuffer();
+                }) > 0) {
+                    return;
+                }
+            } catch (Throwable) {
+                // 协程数触顶时不能让尾批无限滞留。
+            }
+            $this->flushScheduled = false;
+            $this->submitBuffer();
         }
     }
 
-    /**
-     * 发送当前批次。网络调用在当前协程执行，由连接池限制并发并形成自然背压。
-     */
+    /** 显式刷新时等待已提交批次，最多等待一次请求超时，超时后已有发送协程仍继续处理。 */
     public function flush(): void
+    {
+        $this->submitBuffer();
+        if ($this->sending > 0 && Coroutine::inCoroutine()) {
+            $this->drained ??= new Channel(1);
+            $this->drained->pop(max(0.1, (float) ($this->config['timeout'] ?? 5)));
+        }
+    }
+
+    /** 在任何可能让出协程的操作前分离整批记录。 */
+    private function submitBuffer(): void
     {
         if ($this->buffer === []) {
             return;
@@ -184,7 +222,67 @@ class SlsHandler extends AbstractProcessingHandler
         $batch = $this->buffer;
         $this->buffer = [];
         $this->bufferBytes = 0;
+        $this->dispatch($batch);
+    }
 
+    /**
+     * 限制发送协程和排队批数，饱和时直接落盘，避免业务请求等待 SLS。
+     *
+     * @param list<\Aliyun_Log_Models_LogItem> $batch
+     */
+    private function dispatch(array $batch): void
+    {
+        if (! Coroutine::inCoroutine()) {
+            $this->send($batch);
+            return;
+        }
+
+        if ($this->sending >= $this->maxConcurrentBatches) {
+            if (count($this->pending) < $this->maxPendingBatches) {
+                $this->pending[] = $batch;
+            } else {
+                $this->fallbackBatch($batch, new RuntimeException('SLS queue full'), 'overflow');
+            }
+            return;
+        }
+
+        ++$this->sending;
+        try {
+            $id = Coroutine::create(function () use ($batch): void {
+                try {
+                    // 新协程会立即运行到第一次挂起，先让业务返回，再做 PB 编码、压缩和网络请求。
+                    Coroutine::sleep(0.001);
+                    do {
+                        $this->send($batch);
+                        $batch = array_shift($this->pending);
+                    } while ($batch !== null);
+                } finally {
+                    if (--$this->sending === 0 && $this->drained !== null) {
+                        $drained = $this->drained;
+                        $this->drained = null;
+                        $drained->close();
+                    }
+                }
+            });
+            if ($id > 0) {
+                return;
+            }
+            $failure = new RuntimeException('SLS sender unavailable');
+        } catch (Throwable $throwable) {
+            $failure = $throwable;
+        }
+
+        --$this->sending;
+        $this->fallbackBatch($batch, $failure, 'dispatch');
+    }
+
+    /**
+     * 每次只发送已分离的批次，重试期间继续占用同一个发送名额。
+     *
+     * @param list<\Aliyun_Log_Models_LogItem> $batch
+     */
+    private function send(array $batch): void
+    {
         $request = new \Aliyun_Log_Models_PutLogsRequest(
             (string) $this->config['project'],
             (string) $this->config['logStoreName'],
@@ -229,12 +327,18 @@ class SlsHandler extends AbstractProcessingHandler
         }
 
         if ($lastThrowable !== null) {
-            $this->writeFallback(
-                array_map(static fn (\Aliyun_Log_Models_LogItem $item): array => $item->getContents(), $batch),
-                $lastThrowable,
-                'push'
-            );
+            $this->fallbackBatch($batch, $lastThrowable, 'push');
         }
+    }
+
+    /** 将发送失败或超出队列容量的批次交给独立文件日志，避免再次进入 SLS。 */
+    private function fallbackBatch(array $batch, Throwable $throwable, string $stage): void
+    {
+        $this->writeFallback(
+            array_map(static fn (\Aliyun_Log_Models_LogItem $item): array => $item->getContents(), $batch),
+            $throwable,
+            $stage
+        );
     }
 
     /**
@@ -251,7 +355,6 @@ class SlsHandler extends AbstractProcessingHandler
      */
     public function close(): void
     {
-        $this->flushScheduled = false;
         $this->flush();
         parent::close();
     }
@@ -266,6 +369,7 @@ class SlsHandler extends AbstractProcessingHandler
                 $value === null => '',
                 is_bool($value) => $value ? 'true' : 'false',
                 is_int($value), is_float($value) => (string) $value,
+                is_string($value) && preg_match('//u', $value) === 1 => $value,
                 is_string($value) => json_decode(
                     json_encode($value, JSON_INVALID_UTF8_SUBSTITUTE | JSON_THROW_ON_ERROR),
                     true,
